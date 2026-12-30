@@ -1,0 +1,7 @@
+Package {
+    name: "xlsx"
+    version: "0.1.0"
+    entry: "xlsx.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }]
+}

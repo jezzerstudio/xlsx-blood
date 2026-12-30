@@ -1,0 +1,154 @@
+namespace xlsx
+
+// CLI for xlsx.blood; the library lives in lib.blood (same namespace).
+
+pub fn usage() -> str {
+    "xlsx.blood 0.1.0 -- read and write .xlsx in pure Blood (Blood 0.0.28)\nusage: xlsx xlsx2csv FILE.xlsx [SHEET]     sheet (default: first) as CSV to stdout\n       xlsx csv2xlsx IN.csv OUT.xlsx [--sheet NAME] [--freeze-top] [--widths 20,10,15]\n       xlsx info FILE.xlsx                sheets, dimensions, cell-type counts\n       xlsx --help | --version\ncsv2xlsx infers types: empty, TRUE/FALSE, numbers, ISO dates\n(YYYY-MM-DD[ HH:MM:SS]); everything else is text. Formulas are read\nas their cached value and are never evaluated.\n"
+}
+
+pub fn die(msg: str, code: u8) needs { std.sys.Stdio, std.os.Libc } {
+    std.sys.Stdio.eprintln("xlsx: ${msg}")
+    std.os.exit(code)
+}
+
+pub fn load_workbook(path: str) -> Workbook needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    let read_result = try std.sys.Fs.read(path)
+    if read_result is .Err(_) {
+        die("cannot read ${path}", 2u8)
+        return workbook_new()
+    }
+    let wb = read_workbook((read_result.ok() ?? []).view_of())
+    if wb.err != "" {
+        die("${path}: ${wb.err}", 1u8)
+    }
+    wb
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            std.sys.Stdio.write_out(usage())?
+            return
+        }
+        let cmd = args[0].clone()
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            std.sys.Stdio.write_out(usage())?
+            return
+        }
+        if cmd == "--version" || cmd == "-V" {
+            std.sys.Stdio.write_out("xlsx.blood 0.1.0 (Blood 0.0.28)\n")?
+            return
+        }
+        if cmd == "info" {
+            if args.len() != 2u64 { die("usage: xlsx info FILE.xlsx", 2u8); return }
+            let wb = load_workbook(args[1].clone())
+            std.sys.Stdio.write_out(info_text(wb, args[1].clone()))?
+            return
+        }
+        if cmd == "xlsx2csv" {
+            if args.len() < 2u64 || args.len() > 3u64 {
+                die("usage: xlsx xlsx2csv FILE.xlsx [SHEET]", 2u8)
+                return
+            }
+            let wb = load_workbook(args[1].clone())
+            let idx: u64 = 0u64
+            if args.len() == 3u64 {
+                let want = args[2].clone()
+                let found = false
+                let i: u64 = 0u64
+                while i < wb.sheets.len() {
+                    if wb.sheets[i].name == want { idx = i; found = true }
+                    i += 1u64
+                }
+                if !found {
+                    let names = ""
+                    i = 0u64
+                    while i < wb.sheets.len() {
+                        if i > 0u64 { names = "${names}, " }
+                        names = "${names}${wb.sheets[i].name}"
+                        i += 1u64
+                    }
+                    die("no sheet named ${want} (sheets: ${names})", 1u8)
+                    return
+                }
+            }
+            std.sys.Stdio.write_out(sheet_to_csv(wb.sheets[idx]))?
+            return
+        }
+        if cmd == "csv2xlsx" {
+            if args.len() < 3u64 {
+                die("usage: xlsx csv2xlsx IN.csv OUT.xlsx [--sheet NAME] [--freeze-top] [--widths 20,10]", 2u8)
+                return
+            }
+            let in_path = args[1].clone()
+            let out_path = args[2].clone()
+            let sheet_name = "Sheet1"
+            let freeze_top = false
+            let widths: Vec<f64> = []
+            let ai: u64 = 3u64
+            while ai < args.len() {
+                let a = args[ai].clone()
+                ai += 1u64
+                if a == "--sheet" {
+                    if ai >= args.len() { die("--sheet needs a value", 2u8); return }
+                    sheet_name = args[ai].clone()
+                    ai += 1u64
+                } else if a == "--freeze-top" {
+                    freeze_top = true
+                } else if a == "--widths" {
+                    if ai >= args.len() { die("--widths needs a value", 2u8); return }
+                    let spec = args[ai].clone()
+                    ai += 1u64
+                    let cur = ""
+                    let b: [u8] = spec
+                    let bi: u64 = 0u64
+                    while bi <= b.len() {
+                        if bi == b.len() || b[bi] == 44u8 {
+                            widths.push(parse_f64_opt(cur) ?? 0.0f64)
+                            cur = ""
+                        } else {
+                            cur = "${cur}${bytes_str([ b[bi] ])}"
+                        }
+                        bi += 1u64
+                    }
+                } else {
+                    die("unknown flag ${a}", 2u8)
+                    return
+                }
+            }
+            let read_result = try std.sys.Fs.read(in_path)
+            if read_result is .Err(_) {
+                die("cannot read ${in_path}", 2u8)
+                return
+            }
+            let text = bytes_str((read_result.ok() ?? []).view_of())
+            let sheet = sheet_new(sheet_name)
+            if freeze_top { sheet.freeze_row = 1u64 }
+            sheet.widths = widths
+            let csv_rows = parse_csv(text)
+            let r: u64 = 0u64
+            while r < csv_rows.len() {
+                let row: Vec<Cell> = []
+                let c: u64 = 0u64
+                while c < csv_rows[r].len() {
+                    row.push(infer_cell(csv_rows[r][c]))
+                    c += 1u64
+                }
+                sheet.rows.push(row)
+                r += 1u64
+            }
+            let wb = workbook_new()
+            wb.sheets.push(sheet)
+            let bytes = write_workbook(wb)
+            let write_result = try std.sys.Fs.write_atomic(out_path, bytes)
+            if write_result.is_err() {
+                die("cannot write ${out_path}", 2u8)
+                return
+            }
+            std.sys.Stdio.eprintln("xlsx: wrote ${out_path} (${bytes.len()} bytes, ${csv_rows.len()} row(s))")
+            return
+        }
+        die("unknown command ${cmd} (try --help)", 2u8)
+    }
+}

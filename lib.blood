@@ -1,0 +1,1229 @@
+namespace xlsx
+
+// xlsx.blood: read and write .xlsx (Office Open XML SpreadsheetML) in pure
+// Blood, built on the first-party pkg/zip and pkg/xml packages.
+// Reading: workbook sheets, shared strings, inline strings, numbers,
+// booleans, dates (Excel serial + number-format detection), formulas
+// (formula text plus cached value; formulas are never evaluated), errors
+// and empty cells. Writing: multi-sheet workbooks with text / number /
+// boolean / date / formula cells, column widths and freeze panes.
+// Styling beyond date formats, images, charts, merged cells, conditional
+// formatting and pivot tables are out of scope (see README).
+
+pub const KIND_EMPTY: u64 = 0u64
+pub const KIND_TEXT: u64 = 1u64
+pub const KIND_NUMBER: u64 = 2u64
+pub const KIND_BOOL: u64 = 3u64
+pub const KIND_DATE: u64 = 4u64
+pub const KIND_ERROR: u64 = 5u64
+
+pub struct Cell {
+    kind: u64,
+    text: str,
+    num: f64,
+    formula: str,
+}
+
+pub struct Sheet {
+    name: str,
+    rows: Vec<Vec<Cell>>,
+    widths: Vec<f64>,
+    freeze_row: u64,
+    freeze_col: u64,
+}
+
+pub struct Workbook {
+    sheets: Vec<Sheet>,
+    err: str,
+}
+
+pub fn cell_empty() -> Cell { Cell { kind: KIND_EMPTY, text: "", num: 0.0f64, formula: "" } }
+pub fn cell_text(s: str) -> Cell { Cell { kind: KIND_TEXT, text: s.clone(), num: 0.0f64, formula: "" } }
+pub fn cell_number(n: f64) -> Cell { Cell { kind: KIND_NUMBER, text: "", num: n, formula: "" } }
+pub fn cell_bool(b: bool) -> Cell {
+    Cell { kind: KIND_BOOL, text: "", num: if b { 1.0f64 } else { 0.0f64 }, formula: "" }
+}
+pub fn cell_date(serial: f64) -> Cell { Cell { kind: KIND_DATE, text: "", num: serial, formula: "" } }
+pub fn cell_error(s: str) -> Cell { Cell { kind: KIND_ERROR, text: s.clone(), num: 0.0f64, formula: "" } }
+
+pub fn sheet_new(name: str) -> Sheet {
+    Sheet { name: name.clone(), rows: [], widths: [], freeze_row: 0u64, freeze_col: 0u64 }
+}
+
+pub fn workbook_new() -> Workbook { Workbook { sheets: [], err: "" } }
+
+// ---------- small helpers ----------
+
+pub fn bytes_str(data: [u8]) -> str {
+    let r = try std.text.from_utf8_slice(data)
+    if r is .Ok(s) { return s }
+    ""
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+        i += 1u64
+    }
+    bytes_str(out.view_of())
+}
+
+pub fn trim(s: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 10u8 || b[lo] == 13u8) { lo += 1u64 }
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+pub fn parse_f64_opt(s: str) -> Option<f64> {
+    let r = try std.num.parse_f64(trim(s))
+    if r is .Ok(v) { return .Some(v) }
+    .None
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let r: Option<u64> = try std.num.parse_u64(trim(s))
+    r
+}
+
+pub fn fmt_num(n: f64) -> str {
+    if n == 0.0f64 { return "0" }
+    let s = "${n}"
+    if s.ends_with(".0") { return s[0..s.len() - 2u64].clone() }
+    s
+}
+
+pub fn pad2(n: i64) -> str {
+    if n < 10i64 { return "0${n}" }
+    "${n}"
+}
+
+pub fn pad4(n: i64) -> str {
+    let s = "${n}"
+    if s.len() >= 4u64 { return s }
+    if s.len() == 3u64 { return "0${s}" }
+    if s.len() == 2u64 { return "00${s}" }
+    "000${s}"
+}
+
+// Column letters: 0 -> "A", 25 -> "Z", 26 -> "AA".
+pub fn col_letters(col: u64) -> str {
+    let out = ""
+    let n = col + 1u64
+    while n > 0u64 {
+        let rem = (n - 1u64) % 26u64
+        let ch = bytes_str([ (65u64 + rem).to_u8() ])
+        out = "${ch}${out}"
+        n = (n - 1u64) / 26u64
+    }
+    out
+}
+
+pub struct RefPos { col: u64, row: u64, ok: bool }
+
+// Parse a cell reference like "B3" or "$B$3" (0-based col/row).
+pub fn parse_ref(r: str) -> RefPos {
+    let b: [u8] = r
+    let i: u64 = 0u64
+    let col: u64 = 0u64
+    let letters: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 36u8 { i += 1u64; continue }
+        if c >= 65u8 && c <= 90u8 {
+            col = col * 26u64 + (c - 64u8).to_u64()
+            letters += 1u64
+            i += 1u64
+        } else if c >= 97u8 && c <= 122u8 {
+            col = col * 26u64 + (c - 96u8).to_u64()
+            letters += 1u64
+            i += 1u64
+        } else { break }
+    }
+    let row: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 36u8 { i += 1u64; continue }
+        if c >= 48u8 && c <= 57u8 {
+            row = row * 10u64 + (c - 48u8).to_u64()
+            digits += 1u64
+            i += 1u64
+        } else { break }
+    }
+    if letters == 0u64 || digits == 0u64 || row == 0u64 {
+        return RefPos { col: 0u64, row: 0u64, ok: false }
+    }
+    RefPos { col: col - 1u64, row: row - 1u64, ok: true }
+}
+
+// ---------- Excel serial dates ----------
+// Serial 1 = 1900-01-01; serial 60 is Excel's fictitious 1900-02-29
+// (mapped to 1900-02-28 here); serials above 60 count from 1899-12-30.
+
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b != 0i64) && ((a < 0i64) != (b < 0i64)) { return q - 1i64 }
+    q
+}
+
+// Howard Hinnant's days_from_civil / civil_from_days (days since 1970-01-01).
+pub fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y0 - 1i64 } else { y0 }
+    let era = floor_div(y, 400i64)
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub struct Ymd { y: i64, m: i64, d: i64 }
+
+pub fn civil_from_days(z0: i64) -> Ymd {
+    let z = z0 + 719468i64
+    let era = floor_div(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    Ymd { y: if m <= 2i64 { y + 1i64 } else { y }, m: m, d: d }
+}
+
+pub fn serial_to_iso(serial: f64) -> str {
+    if serial < 0.0f64 { return fmt_num(serial) }
+    let whole = serial.to_i64()
+    let frac = serial - whole.to_f64()
+    let secs = (frac * 86400.0f64 + 0.5f64).to_i64()
+    let days = whole
+    let s_of_day = secs
+    if s_of_day >= 86400i64 { days += 1i64; s_of_day -= 86400i64 }
+    let base: i64 = if days <= 60i64 {
+        days_from_civil(1899i64, 12i64, 31i64)
+    } else {
+        days_from_civil(1899i64, 12i64, 30i64)
+    }
+    let ymd = civil_from_days(base + days)
+    let date = "${pad4(ymd.y)}-${pad2(ymd.m)}-${pad2(ymd.d)}"
+    if s_of_day == 0i64 { return date }
+    let hh = s_of_day / 3600i64
+    let mm = (s_of_day % 3600i64) / 60i64
+    let ss = s_of_day % 60i64
+    "${date} ${pad2(hh)}:${pad2(mm)}:${pad2(ss)}"
+}
+
+// Parse "YYYY-MM-DD" optionally followed by " HH:MM" or " HH:MM:SS"
+// (a 'T' separator is also accepted). Returns the Excel serial.
+pub fn iso_to_serial(s0: str) -> Option<f64> {
+    let s = trim(s0)
+    let b: [u8] = s
+    if b.len() < 10u64 { return .None }
+    if b[4u64] != 45u8 || b[7u64] != 45u8 { return .None }
+    let y = parse_u64_opt(s[0..4u64].clone())
+    let mo = parse_u64_opt(s[5..7u64].clone())
+    let d = parse_u64_opt(s[8..10u64].clone())
+    if y is .None || mo is .None || d is .None { return .None }
+    let yy = (y ?? 0u64).to_i64()
+    let mm = (mo ?? 0u64).to_i64()
+    let dd = (d ?? 0u64).to_i64()
+    if yy < 1900i64 || mm < 1i64 || mm > 12i64 || dd < 1i64 || dd > 31i64 { return .None }
+    let check = civil_from_days(days_from_civil(yy, mm, dd))
+    if check.y != yy || check.m != mm || check.d != dd { return .None }
+    let secs: i64 = 0i64
+    if b.len() > 10u64 {
+        if b[10u64] != 32u8 && b[10u64] != 84u8 { return .None }
+        if b.len() < 16u64 || b[13u64] != 58u8 { return .None }
+        let hh = parse_u64_opt(s[11..13u64].clone())
+        let mi = parse_u64_opt(s[14..16u64].clone())
+        if hh is .None || mi is .None { return .None }
+        secs = (hh ?? 0u64).to_i64() * 3600i64 + (mi ?? 0u64).to_i64() * 60i64
+        if b.len() >= 19u64 && b[16u64] == 58u8 {
+            let ss = parse_u64_opt(s[17..19u64].clone())
+            if ss is .None { return .None }
+            secs += (ss ?? 0u64).to_i64()
+        } else if b.len() != 16u64 { return .None }
+        if secs >= 86400i64 { return .None }
+    }
+    let days = days_from_civil(yy, mm, dd)
+    let serial_days = if days < days_from_civil(1900i64, 3i64, 1i64) {
+        days - days_from_civil(1899i64, 12i64, 31i64)
+    } else {
+        days - days_from_civil(1899i64, 12i64, 30i64)
+    }
+    .Some(serial_days.to_f64() + secs.to_f64() / 86400.0f64)
+}
+
+// ---------- XML event scanning (pkg/xml) ----------
+
+pub const EV_START: u64 = 0u64
+pub const EV_END: u64 = 1u64
+pub const EV_EMPTY: u64 = 2u64
+pub const EV_TEXT: u64 = 3u64
+
+pub struct Attr { name: str, qname: str, value: str }
+pub struct Ev { kind: u64, name: str, text: str, attrs: Vec<Attr> }
+pub struct ScanOut { events: Vec<Ev>, err: str }
+
+pub fn scan_xml(data: [u8]) -> ScanOut {
+    let events: Vec<Ev> = []
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    loop {
+        let step = try s.next()
+        if step is .Err(_) {
+            return ScanOut { events: events, err: "malformed XML" }
+        }
+        let st = step.ok() ?? .Eof
+        match st {
+            .Token { token } => {
+                let buf = s.buffer()
+                if token.kind is .StartTag || token.kind is .EmptyTag || token.kind is .EndTag {
+                    let attrs: Vec<Attr> = []
+                    if token.kind is .StartTag || token.kind is .EmptyTag {
+                        let it = token.attrs(buf)
+                        loop {
+                            let nxt = it.next(buf)
+                            if nxt is .Some(at) {
+                                attrs.push(Attr {
+                                    name: bytes_str(at.local(buf)),
+                                    qname: bytes_str(at.qualified(buf)),
+                                    value: at.value(buf),
+                                })
+                            } else { break }
+                        }
+                    }
+                    let kind = if token.kind is .StartTag { EV_START }
+                        else if token.kind is .EmptyTag { EV_EMPTY } else { EV_END }
+                    events.push(Ev {
+                        kind: kind,
+                        name: bytes_str(token.local(buf)),
+                        text: "",
+                        attrs: attrs,
+                    })
+                } else if token.kind is .Text || token.kind is .Cdata {
+                    let raw = token.content(buf)
+                    let text = if token.kind is .Cdata { bytes_str(raw) } else { xml.decode(raw) }
+                    events.push(Ev { kind: EV_TEXT, name: "", text: text, attrs: [] })
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    ScanOut { events: events, err: "" }
+}
+
+pub fn ev_attr(ev: Ev, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < ev.attrs.len() {
+        if ev.attrs[i].name == name { return .Some(ev.attrs[i].value.clone()) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn ev_attr_q(ev: Ev, qname: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < ev.attrs.len() {
+        if ev.attrs[i].qname == qname { return .Some(ev.attrs[i].value.clone()) }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------- reading ----------
+
+pub struct SheetRef { name: str, rid: str }
+pub struct Rel { id: str, target: str, typ: str }
+
+pub fn parse_sheet_refs(data: [u8]) -> Vec<SheetRef> {
+    let out: Vec<SheetRef> = []
+    let scan = scan_xml(data)
+    let i: u64 = 0u64
+    while i < scan.events.len() {
+        let ev = scan.events[i]
+        i += 1u64
+        if (ev.kind == EV_START || ev.kind == EV_EMPTY) && ev.name == "sheet" {
+            let name = ev_attr(ev, "name") ?? ""
+            let rid = ev_attr_q(ev, "r:id") ?? (ev_attr(ev, "id") ?? "")
+            out.push(SheetRef { name: name, rid: rid })
+        }
+    }
+    out
+}
+
+pub fn workbook_date1904(data: [u8]) -> bool {
+    let scan = scan_xml(data)
+    let i: u64 = 0u64
+    while i < scan.events.len() {
+        let ev = scan.events[i]
+        i += 1u64
+        if ev.name == "workbookPr" {
+            let v = lower(ev_attr(ev, "date1904") ?? "")
+            return v == "1" || v == "true"
+        }
+    }
+    false
+}
+
+pub fn parse_rels(data: [u8]) -> Vec<Rel> {
+    let out: Vec<Rel> = []
+    let scan = scan_xml(data)
+    let i: u64 = 0u64
+    while i < scan.events.len() {
+        let ev = scan.events[i]
+        i += 1u64
+        if (ev.kind == EV_START || ev.kind == EV_EMPTY) && ev.name == "Relationship" {
+            out.push(Rel {
+                id: ev_attr(ev, "Id") ?? "",
+                target: ev_attr(ev, "Target") ?? "",
+                typ: ev_attr(ev, "Type") ?? "",
+            })
+        }
+    }
+    out
+}
+
+// Resolve a relationship target against xl/ ("worksheets/sheet1.xml",
+// "/xl/worksheets/sheet1.xml", "../xl/..." style targets).
+pub fn resolve_target(target: str) -> str {
+    let t = target.clone()
+    if t.starts_with("/") { return t[1..t.len()].clone() }
+    let parts: Vec<str> = ["xl"]
+    let cur = ""
+    let b: [u8] = t
+    let i: u64 = 0u64
+    while i <= b.len() {
+        if i == b.len() || b[i] == 47u8 {
+            if cur == ".." {
+                if parts.len() > 0u64 { let _ = try parts.pop() }
+            } else if cur != "" && cur != "." {
+                parts.push(cur.clone())
+            }
+            cur = ""
+        } else {
+            cur = "${cur}${bytes_str([ b[i] ])}"
+        }
+        i += 1u64
+    }
+    let out = ""
+    let j: u64 = 0u64
+    while j < parts.len() {
+        if j > 0u64 { out = "${out}/" }
+        out = "${out}${parts[j]}"
+        j += 1u64
+    }
+    out
+}
+
+pub fn parse_shared_strings(data: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let scan = scan_xml(data)
+    let in_si = false
+    let in_t = false
+    let cur = ""
+    let i: u64 = 0u64
+    while i < scan.events.len() {
+        let ev = scan.events[i]
+        i += 1u64
+        if ev.kind == EV_START && ev.name == "si" { in_si = true; cur = "" }
+        else if ev.kind == EV_EMPTY && ev.name == "si" { out.push("") }
+        else if ev.kind == EV_END && ev.name == "si" && in_si { out.push(cur.clone()); in_si = false }
+        else if in_si && ev.kind == EV_START && ev.name == "t" { in_t = true }
+        else if in_si && ev.kind == EV_END && ev.name == "t" { in_t = false }
+        else if in_si && in_t && ev.kind == EV_TEXT { cur = "${cur}${ev.text}" }
+    }
+    out
+}
+
+pub fn is_builtin_date_fmt(id: u64) -> bool {
+    (id >= 14u64 && id <= 22u64) || (id >= 27u64 && id <= 36u64)
+        || (id >= 45u64 && id <= 47u64) || id == 50u64 || id == 57u64
+}
+
+// Heuristic: strip quoted literals and [bracketed] sections, then a format
+// mentioning year/day, or hour with minute/second, or month with a date
+// separator, is a date/time format.
+pub fn is_date_format_code(code0: str) -> bool {
+    let code = lower(code0)
+    let clean = ""
+    let b: [u8] = code
+    let i: u64 = 0u64
+    let skip: u8 = 0u8
+    while i < b.len() {
+        let c = b[i]
+        if skip != 0u8 {
+            if c == skip { skip = 0u8 }
+        } else if c == 34u8 { skip = 34u8 }
+        else if c == 91u8 { skip = 93u8 }
+        else if c == 92u8 { i += 1u64 }
+        else { clean = "${clean}${bytes_str([ c ])}" }
+        i += 1u64
+    }
+    if clean.contains("y") || clean.contains("d") { return true }
+    if clean.contains("h") && (clean.contains("m") || clean.contains("s")) { return true }
+    if clean.contains("m") && (clean.contains("/") || clean.contains("-")) { return true }
+    false
+}
+
+// Returns, per cellXfs index, whether that style is a date/time format.
+pub fn parse_style_date_flags(data: [u8]) -> Vec<bool> {
+    let fmt_ids: Vec<u64> = []
+    let fmt_codes: Vec<str> = []
+    let flags: Vec<bool> = []
+    let scan = scan_xml(data)
+    let section = ""
+    let i: u64 = 0u64
+    while i < scan.events.len() {
+        let ev = scan.events[i]
+        i += 1u64
+        if ev.kind == EV_START && (ev.name == "numFmts" || ev.name == "cellXfs") {
+            section = ev.name.clone()
+        } else if ev.kind == EV_END && (ev.name == "numFmts" || ev.name == "cellXfs") {
+            section = ""
+        } else if (ev.kind == EV_START || ev.kind == EV_EMPTY) && ev.name == "numFmt" && section == "numFmts" {
+            fmt_ids.push(parse_u64_opt(ev_attr(ev, "numFmtId") ?? "") ?? 0u64)
+            fmt_codes.push(ev_attr(ev, "formatCode") ?? "")
+        } else if (ev.kind == EV_START || ev.kind == EV_EMPTY) && ev.name == "xf" && section == "cellXfs" {
+            let id = parse_u64_opt(ev_attr(ev, "numFmtId") ?? "") ?? 0u64
+            let is_date = is_builtin_date_fmt(id)
+            if !is_date {
+                let j: u64 = 0u64
+                while j < fmt_ids.len() {
+                    if fmt_ids[j] == id && is_date_format_code(fmt_codes[j]) { is_date = true }
+                    j += 1u64
+                }
+            }
+            flags.push(is_date)
+        }
+    }
+    flags
+}
+
+pub fn ensure_row(mut sheet: Sheet, row: u64) {
+    while sheet.rows.len() <= row {
+        let empty: Vec<Cell> = []
+        sheet.rows.push(empty)
+    }
+}
+
+pub fn place_cell(mut sheet: Sheet, row: u64, col: u64, move cell: Cell) {
+    ensure_row(mut sheet, row)
+    let r = sheet.rows[row].clone()
+    while r.len() <= col { r.push(cell_empty()) }
+    r[col] = cell
+    sheet.rows[row] = r
+}
+
+pub fn parse_sheet(data: [u8], shared: Vec<str>, date_flags: Vec<bool>) -> Sheet {
+    let sheet = sheet_new("")
+    let scan = scan_xml(data)
+    let cur_row: i64 = -1i64
+    let next_col: u64 = 0u64
+    let in_cell = false
+    let c_ref = ""
+    let c_type = ""
+    let c_style: i64 = -1i64
+    let c_formula = ""
+    let c_value = ""
+    let c_inline = ""
+    let capture = ""
+    let i: u64 = 0u64
+    while i < scan.events.len() {
+        let ev = scan.events[i]
+        i += 1u64
+        if (ev.kind == EV_START || ev.kind == EV_EMPTY) && ev.name == "pane" {
+            let state = ev_attr(ev, "state") ?? ""
+            if state == "frozen" || state == "frozenSplit" {
+                sheet.freeze_col = parse_u64_opt(ev_attr(ev, "xSplit") ?? "") ?? 0u64
+                sheet.freeze_row = parse_u64_opt(ev_attr(ev, "ySplit") ?? "") ?? 0u64
+            }
+        } else if (ev.kind == EV_START || ev.kind == EV_EMPTY) && ev.name == "col" {
+            let min = parse_u64_opt(ev_attr(ev, "min") ?? "") ?? 0u64
+            let max = parse_u64_opt(ev_attr(ev, "max") ?? "") ?? min
+            let width = parse_f64_opt(ev_attr(ev, "width") ?? "") ?? 0.0f64
+            if min >= 1u64 && width > 0.0f64 {
+                let c = min - 1u64
+                let last = if max >= min { max - 1u64 } else { c }
+                while c <= last && c < 16384u64 {
+                    while sheet.widths.len() <= c { sheet.widths.push(0.0f64) }
+                    sheet.widths[c] = width
+                    c += 1u64
+                }
+            }
+        } else if ev.kind == EV_START && ev.name == "row" {
+            let r = parse_u64_opt(ev_attr(ev, "r") ?? "")
+            if r is .Some(v) && v >= 1u64 { cur_row = (v - 1u64).to_i64() }
+            else { cur_row += 1i64 }
+            next_col = 0u64
+            if cur_row >= 0i64 { ensure_row(mut sheet, cur_row.to_u64()) }
+        } else if (ev.kind == EV_START || ev.kind == EV_EMPTY) && ev.name == "c" {
+            in_cell = true
+            c_ref = ev_attr(ev, "r") ?? ""
+            c_type = ev_attr(ev, "t") ?? ""
+            c_style = -1i64
+            let st = parse_u64_opt(ev_attr(ev, "s") ?? "")
+            if st is .Some(v) { c_style = v.to_i64() }
+            c_formula = ""
+            c_value = ""
+            c_inline = ""
+            capture = ""
+            if ev.kind == EV_EMPTY {
+                finish_cell(mut sheet, cur_row, mut next_col, c_ref, c_type, c_style,
+                    c_formula, c_value, c_inline, shared, date_flags)
+                in_cell = false
+            }
+        } else if in_cell && ev.kind == EV_START && (ev.name == "f" || ev.name == "v" || ev.name == "t") {
+            capture = ev.name.clone()
+        } else if in_cell && ev.kind == EV_END && (ev.name == "f" || ev.name == "v" || ev.name == "t") {
+            capture = ""
+        } else if in_cell && ev.kind == EV_TEXT && capture != "" {
+            if capture == "f" { c_formula = "${c_formula}${ev.text}" }
+            else if capture == "v" { c_value = "${c_value}${ev.text}" }
+            else { c_inline = "${c_inline}${ev.text}" }
+        } else if in_cell && ev.kind == EV_END && ev.name == "c" {
+            finish_cell(mut sheet, cur_row, mut next_col, c_ref, c_type, c_style,
+                c_formula, c_value, c_inline, shared, date_flags)
+            in_cell = false
+            capture = ""
+        }
+    }
+    sheet
+}
+
+pub fn finish_cell(mut sheet: Sheet, cur_row: i64, mut next_col: u64,
+    c_ref: str, c_type: str, c_style: i64, formula: str, value: str,
+    inline: str, shared: Vec<str>, date_flags: Vec<bool>) {
+    let row: u64 = if cur_row < 0i64 { 0u64 } else { cur_row.to_u64() }
+    let col = next_col
+    let pos = parse_ref(c_ref)
+    if pos.ok { row = pos.row; col = pos.col }
+    next_col = col + 1u64
+    let cell = cell_empty()
+    if c_type == "s" {
+        let idx = parse_u64_opt(value)
+        if idx is .Some(v) && v < shared.len() { cell = cell_text(shared[v]) }
+    } else if c_type == "inlineStr" {
+        cell = cell_text(inline)
+    } else if c_type == "str" {
+        cell = cell_text(value)
+    } else if c_type == "b" {
+        let v = lower(trim(value))
+        cell = cell_bool(v == "1" || v == "true")
+    } else if c_type == "e" {
+        cell = cell_error(value)
+    } else if trim(value) != "" {
+        let n = parse_f64_opt(value)
+        if n is .Some(v) {
+            let is_date = c_style >= 0i64 && c_style.to_u64() < date_flags.len()
+                && date_flags[c_style.to_u64()]
+            cell = if is_date { cell_date(v) } else { cell_number(v) }
+        }
+    }
+    cell.formula = formula.clone()
+    place_cell(mut sheet, row, col, move cell)
+}
+
+pub fn part_bytes(arch: zip.Archive, path: str) -> Option<Vec<u8>> {
+    let r = try arch.bytes(path, zip.Options.default())
+    if r is .Ok(b) { return .Some(b) }
+    .None
+}
+
+pub fn read_workbook(data: [u8]) -> Workbook {
+    let wb = workbook_new()
+    let opened = try zip.Archive.from_bytes(data)
+    if opened is .Err(_) {
+        wb.err = "not a valid .xlsx (ZIP) file"
+        return wb
+    }
+    let arch = opened.ok() ?? zip.Archive.new()
+    let wb_xml = part_bytes(arch, "xl/workbook.xml")
+    if wb_xml is .None {
+        wb.err = "missing xl/workbook.xml (not an .xlsx workbook?)"
+        return wb
+    }
+    let wb_bytes = wb_xml ?? []
+    let refs = parse_sheet_refs(wb_bytes.view_of())
+    if refs.len() == 0u64 {
+        wb.err = "workbook declares no sheets"
+        return wb
+    }
+    let date1904 = workbook_date1904(wb_bytes.view_of())
+    let rels: Vec<Rel> = []
+    let rels_xml = part_bytes(arch, "xl/_rels/workbook.xml.rels")
+    if rels_xml is .Some(b) { rels = parse_rels(b.view_of()) }
+    let shared: Vec<str> = []
+    let date_flags: Vec<bool> = []
+    let j: u64 = 0u64
+    while j < rels.len() {
+        if rels[j].typ.ends_with("/sharedStrings") {
+            let p = part_bytes(arch, resolve_target(rels[j].target))
+            if p is .Some(b) { shared = parse_shared_strings(b.view_of()) }
+        } else if rels[j].typ.ends_with("/styles") {
+            let p = part_bytes(arch, resolve_target(rels[j].target))
+            if p is .Some(b) { date_flags = parse_style_date_flags(b.view_of()) }
+        }
+        j += 1u64
+    }
+    if shared.len() == 0u64 {
+        let p = part_bytes(arch, "xl/sharedStrings.xml")
+        if p is .Some(b) { shared = parse_shared_strings(b.view_of()) }
+    }
+    if date_flags.len() == 0u64 {
+        let p = part_bytes(arch, "xl/styles.xml")
+        if p is .Some(b) { date_flags = parse_style_date_flags(b.view_of()) }
+    }
+    let i: u64 = 0u64
+    while i < refs.len() {
+        let target = ""
+        let k: u64 = 0u64
+        while k < rels.len() {
+            if rels[k].id == refs[i].rid { target = resolve_target(rels[k].target) }
+            k += 1u64
+        }
+        if target == "" { target = "xl/worksheets/sheet${i + 1u64}.xml" }
+        let part = part_bytes(arch, target)
+        if part is .None {
+            wb.err = "sheet part ${target} missing from package"
+            return wb
+        }
+        let sheet = parse_sheet((part ?? []).view_of(), shared, date_flags)
+        sheet.name = refs[i].name.clone()
+        if date1904 {
+            let r: u64 = 0u64
+            while r < sheet.rows.len() {
+                let c: u64 = 0u64
+                while c < sheet.rows[r].len() {
+                    if sheet.rows[r][c].kind == KIND_DATE {
+                        let cell = sheet.rows[r][c].clone()
+                        cell.num += 1462.0f64
+                        let row = sheet.rows[r].clone()
+                        row[c] = cell
+                        sheet.rows[r] = row
+                    }
+                    c += 1u64
+                }
+                r += 1u64
+            }
+        }
+        wb.sheets.push(sheet)
+        i += 1u64
+    }
+    wb
+}
+
+// ---------- writing ----------
+
+pub fn esc_text(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    xml.escape_text(mut b, s)
+    bytes_str(b.view_of())
+}
+
+pub fn esc_attr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    xml.escape_attr(mut b, s)
+    bytes_str(b.view_of())
+}
+
+pub fn sanitize_sheet_name(name0: str) -> str {
+    let out = ""
+    let b: [u8] = name0
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 91u8 || c == 93u8 || c == 58u8 || c == 42u8 || c == 63u8 || c == 47u8 || c == 92u8 {
+            out = "${out}-"
+        } else {
+            out = "${out}${bytes_str([ c ])}"
+        }
+        i += 1u64
+    }
+    if trim(out) == "" { out = "Sheet" }
+    if out.len() > 31u64 {
+        out = out[0..out.floor_char_boundary(31u64)].clone()
+    }
+    out
+}
+
+pub fn sheet_dimension(sheet: Sheet) -> str {
+    let max_col: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sheet.rows.len() {
+        if sheet.rows[i].len() > max_col { max_col = sheet.rows[i].len() }
+        i += 1u64
+    }
+    if sheet.rows.len() == 0u64 || max_col == 0u64 { return "A1" }
+    "A1:${col_letters(max_col - 1u64)}${sheet.rows.len()}"
+}
+
+pub fn sheet_to_xml(sheet: Sheet, shared: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+    out.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
+    out.push_str("<dimension ref=\"${sheet_dimension(sheet)}\"/>")
+    out.push_str("<sheetViews><sheetView workbookViewId=\"0\">")
+    if sheet.freeze_row > 0u64 || sheet.freeze_col > 0u64 {
+        let pane = if sheet.freeze_row > 0u64 && sheet.freeze_col > 0u64 { "bottomRight" }
+            else if sheet.freeze_row > 0u64 { "bottomLeft" } else { "topRight" }
+        out.push_str("<pane")
+        if sheet.freeze_col > 0u64 { out.push_str(" xSplit=\"${sheet.freeze_col}\"") }
+        if sheet.freeze_row > 0u64 { out.push_str(" ySplit=\"${sheet.freeze_row}\"") }
+        out.push_str(" topLeftCell=\"${col_letters(sheet.freeze_col)}${sheet.freeze_row + 1u64}\"")
+        out.push_str(" activePane=\"${pane}\" state=\"frozen\"/>")
+        out.push_str("<selection pane=\"${pane}\" activeCell=\"${col_letters(sheet.freeze_col)}${sheet.freeze_row + 1u64}\" sqref=\"${col_letters(sheet.freeze_col)}${sheet.freeze_row + 1u64}\"/>")
+    }
+    out.push_str("</sheetView></sheetViews>")
+    out.push_str("<sheetFormatPr defaultRowHeight=\"15\"/>")
+    let any_width = false
+    let wi: u64 = 0u64
+    while wi < sheet.widths.len() {
+        if sheet.widths[wi] > 0.0f64 { any_width = true }
+        wi += 1u64
+    }
+    if any_width {
+        out.push_str("<cols>")
+        let c: u64 = 0u64
+        while c < sheet.widths.len() {
+            if sheet.widths[c] > 0.0f64 {
+                out.push_str("<col min=\"${c + 1u64}\" max=\"${c + 1u64}\" width=\"${fmt_num(sheet.widths[c])}\" customWidth=\"1\"/>")
+            }
+            c += 1u64
+        }
+        out.push_str("</cols>")
+    }
+    out.push_str("<sheetData>")
+    let r: u64 = 0u64
+    while r < sheet.rows.len() {
+        out.push_str("<row r=\"${r + 1u64}\">")
+        let c: u64 = 0u64
+        while c < sheet.rows[r].len() {
+            let cell = sheet.rows[r][c].clone()
+            if cell.kind != KIND_EMPTY || cell.formula != "" {
+                let ref = "${col_letters(c)}${r + 1u64}"
+                out.push_str("<c r=\"${ref}\"")
+                if cell.kind == KIND_TEXT && cell.formula == "" {
+                    out.push_str(" t=\"s\"")
+                } else if cell.kind == KIND_TEXT {
+                    out.push_str(" t=\"str\"")
+                } else if cell.kind == KIND_BOOL {
+                    out.push_str(" t=\"b\"")
+                } else if cell.kind == KIND_ERROR {
+                    out.push_str(" t=\"e\"")
+                } else if cell.kind == KIND_DATE {
+                    let whole = cell.num.to_i64().to_f64()
+                    let style = if cell.num == whole { 1u64 } else { 2u64 }
+                    out.push_str(" s=\"${style}\"")
+                }
+                out.push_str(">")
+                if cell.formula != "" {
+                    out.push_str("<f>${esc_text(cell.formula)}</f>")
+                }
+                if cell.kind == KIND_TEXT && cell.formula == "" {
+                    let idx: u64 = 0u64
+                    while idx < shared.len() && shared[idx] != cell.text { idx += 1u64 }
+                    out.push_str("<v>${idx}</v>")
+                } else if cell.kind == KIND_TEXT || cell.kind == KIND_ERROR {
+                    out.push_str("<v>${esc_text(cell.text)}</v>")
+                } else if cell.kind == KIND_BOOL {
+                    out.push_str("<v>${if cell.num != 0.0f64 { "1" } else { "0" }}</v>")
+                } else if cell.kind == KIND_NUMBER || cell.kind == KIND_DATE {
+                    out.push_str("<v>${fmt_num(cell.num)}</v>")
+                }
+                out.push_str("</c>")
+            }
+            c += 1u64
+        }
+        out.push_str("</row>")
+        r += 1u64
+    }
+    out.push_str("</sheetData></worksheet>")
+    bytes_str(out.view_of())
+}
+
+pub fn write_workbook(wb: Workbook) -> Vec<u8> {
+    let sheets = wb.sheets.clone()
+    if sheets.len() == 0u64 { sheets.push(sheet_new("Sheet1")) }
+    let shared: Vec<str> = []
+    let total_strings: u64 = 0u64
+    let si: u64 = 0u64
+    while si < sheets.len() {
+        let r: u64 = 0u64
+        while r < sheets[si].rows.len() {
+            let c: u64 = 0u64
+            while c < sheets[si].rows[r].len() {
+                let cell = sheets[si].rows[r][c]
+                if cell.kind == KIND_TEXT && cell.formula == "" {
+                    total_strings += 1u64
+                    let found = false
+                    let k: u64 = 0u64
+                    while k < shared.len() {
+                        if shared[k] == cell.text { found = true }
+                        k += 1u64
+                    }
+                    if !found { shared.push(cell.text.clone()) }
+                }
+                c += 1u64
+            }
+            r += 1u64
+        }
+        si += 1u64
+    }
+    let arch = zip.Archive.new()
+    let decl = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+    let ct = std.bytes.Bytes.new()
+    ct.push_str(decl)
+    ct.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">")
+    ct.push_str("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
+    ct.push_str("<Default Extension=\"xml\" ContentType=\"application/xml\"/>")
+    ct.push_str("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>")
+    let i: u64 = 0u64
+    while i < sheets.len() {
+        ct.push_str("<Override PartName=\"/xl/worksheets/sheet${i + 1u64}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+        i += 1u64
+    }
+    ct.push_str("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>")
+    ct.push_str("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>")
+    ct.push_str("<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>")
+    ct.push_str("</Types>")
+    let _ = try arch.put("[Content_Types].xml", ct.view_of(), .Deflated)
+    let root_rels = "${decl}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>"
+    let _ = try arch.put("_rels/.rels", root_rels, .Deflated)
+    let core = "${decl}<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:creator>xlsx.blood</dc:creator></cp:coreProperties>"
+    let _ = try arch.put("docProps/core.xml", core, .Deflated)
+    let wbxml = std.bytes.Bytes.new()
+    wbxml.push_str(decl)
+    wbxml.push_str("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
+    wbxml.push_str("<workbookPr/><bookViews><workbookView/></bookViews><sheets>")
+    i = 0u64
+    while i < sheets.len() {
+        let name = sanitize_sheet_name(sheets[i].name)
+        wbxml.push_str("<sheet name=\"${esc_attr(name)}\" sheetId=\"${i + 1u64}\" r:id=\"rId${i + 1u64}\"/>")
+        i += 1u64
+    }
+    wbxml.push_str("</sheets><calcPr calcId=\"191029\"/></workbook>")
+    let _ = try arch.put("xl/workbook.xml", wbxml.view_of(), .Deflated)
+    let wrels = std.bytes.Bytes.new()
+    wrels.push_str(decl)
+    wrels.push_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+    i = 0u64
+    while i < sheets.len() {
+        wrels.push_str("<Relationship Id=\"rId${i + 1u64}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet${i + 1u64}.xml\"/>")
+        i += 1u64
+    }
+    wrels.push_str("<Relationship Id=\"rId${sheets.len() + 1u64}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>")
+    wrels.push_str("<Relationship Id=\"rId${sheets.len() + 2u64}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>")
+    wrels.push_str("</Relationships>")
+    let _ = try arch.put("xl/_rels/workbook.xml.rels", wrels.view_of(), .Deflated)
+    let ss = std.bytes.Bytes.new()
+    ss.push_str(decl)
+    ss.push_str("<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"${total_strings}\" uniqueCount=\"${shared.len()}\">")
+    i = 0u64
+    while i < shared.len() {
+        let preserve = if shared[i] != trim(shared[i]) { " xml:space=\"preserve\"" } else { "" }
+        ss.push_str("<si><t${preserve}>${esc_text(shared[i])}</t></si>")
+        i += 1u64
+    }
+    ss.push_str("</sst>")
+    let _ = try arch.put("xl/sharedStrings.xml", ss.view_of(), .Deflated)
+    let styles = "${decl}<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"2\"><numFmt numFmtId=\"164\" formatCode=\"yyyy-mm-dd\"/><numFmt numFmtId=\"165\" formatCode=\"yyyy-mm-dd hh:mm:ss\"/></numFmts><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"3\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/><xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"
+    let _ = try arch.put("xl/styles.xml", styles, .Deflated)
+    i = 0u64
+    while i < sheets.len() {
+        let xml_text = sheet_to_xml(sheets[i], shared)
+        let _ = try arch.put("xl/worksheets/sheet${i + 1u64}.xml", xml_text, .Deflated)
+        i += 1u64
+    }
+    zip.Archive.to_bytes(arch)
+}
+
+// ---------- CSV ----------
+
+pub fn parse_csv(text: str) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let field = ""
+    let quoted = false
+    let started = false
+    let b: [u8] = text
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if quoted {
+            if c == 34u8 {
+                if i + 1u64 < b.len() && b[i + 1u64] == 34u8 {
+                    field = "${field}\""
+                    i += 1u64
+                } else { quoted = false }
+            } else {
+                field = "${field}${bytes_str([ c ])}"
+            }
+        } else if c == 34u8 && field == "" && !started {
+            quoted = true
+            started = true
+        } else if c == 44u8 {
+            row.push(field.clone())
+            field = ""
+            started = false
+        } else if c == 10u8 || c == 13u8 {
+            if c == 13u8 && i + 1u64 < b.len() && b[i + 1u64] == 10u8 { i += 1u64 }
+            row.push(field.clone())
+            field = ""
+            started = false
+            rows.push(row.clone())
+            row = []
+        } else {
+            field = "${field}${bytes_str([ c ])}"
+            started = true
+        }
+        i += 1u64
+    }
+    if field != "" || row.len() > 0u64 || started {
+        row.push(field.clone())
+        rows.push(row.clone())
+    }
+    rows
+}
+
+// Strict number shape for CSV type inference: optional sign, digits with an
+// optional fraction/exponent. Leading-zero integers ("007") stay text.
+pub fn looks_like_number(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    if b[0u64] == 43u8 || b[0u64] == 45u8 { i = 1u64 }
+    let int_digits: u64 = 0u64
+    let first_digit: u8 = 0u8
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        if int_digits == 0u64 { first_digit = b[i] }
+        int_digits += 1u64
+        i += 1u64
+    }
+    let frac_digits: u64 = 0u64
+    if i < b.len() && b[i] == 46u8 {
+        i += 1u64
+        while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+            frac_digits += 1u64
+            i += 1u64
+        }
+    }
+    if int_digits == 0u64 && frac_digits == 0u64 { return false }
+    if int_digits > 1u64 && first_digit == 48u8 && frac_digits == 0u64 { return false }
+    if i < b.len() && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1u64
+        if i < b.len() && (b[i] == 43u8 || b[i] == 45u8) { i += 1u64 }
+        let exp_digits: u64 = 0u64
+        while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+            exp_digits += 1u64
+            i += 1u64
+        }
+        if exp_digits == 0u64 { return false }
+    }
+    i == b.len()
+}
+
+pub fn infer_cell(s: str) -> Cell {
+    if s == "" { return cell_empty() }
+    let low = lower(s)
+    if low == "true" { return cell_bool(true) }
+    if low == "false" { return cell_bool(false) }
+    let serial = iso_to_serial(s)
+    if serial is .Some(v) { return cell_date(v) }
+    if looks_like_number(s) {
+        let n = parse_f64_opt(s)
+        if n is .Some(v) { return cell_number(v) }
+    }
+    cell_text(s)
+}
+
+pub fn cell_display(cell: Cell) -> str {
+    if cell.kind == KIND_TEXT || cell.kind == KIND_ERROR { return cell.text.clone() }
+    if cell.kind == KIND_NUMBER { return fmt_num(cell.num) }
+    if cell.kind == KIND_BOOL { return if cell.num != 0.0f64 { "TRUE" } else { "FALSE" } }
+    if cell.kind == KIND_DATE { return serial_to_iso(cell.num) }
+    ""
+}
+
+pub fn csv_escape(s: str) -> str {
+    if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+        let out = "\""
+        let b: [u8] = s
+        let i: u64 = 0u64
+        while i < b.len() {
+            if b[i] == 34u8 { out = "${out}\"\"" }
+            else { out = "${out}${bytes_str([ b[i] ])}" }
+            i += 1u64
+        }
+        return "${out}\""
+    }
+    s.clone()
+}
+
+pub fn sheet_to_csv(sheet: Sheet) -> str {
+    let out = std.bytes.Bytes.new()
+    let r: u64 = 0u64
+    while r < sheet.rows.len() {
+        let c: u64 = 0u64
+        while c < sheet.rows[r].len() {
+            if c > 0u64 { out.push_str(",") }
+            out.push_str(csv_escape(cell_display(sheet.rows[r][c])))
+            c += 1u64
+        }
+        out.push_str("\n")
+        r += 1u64
+    }
+    bytes_str(out.view_of())
+}
+
+pub fn info_text(wb: Workbook, path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${path}: ${wb.sheets.len()} sheet(s)\n")
+    let i: u64 = 0u64
+    while i < wb.sheets.len() {
+        let sheet = wb.sheets[i]
+        let max_col: u64 = 0u64
+        let counts: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let formulas: u64 = 0u64
+        let r: u64 = 0u64
+        while r < sheet.rows.len() {
+            if sheet.rows[r].len() > max_col { max_col = sheet.rows[r].len() }
+            let c: u64 = 0u64
+            while c < sheet.rows[r].len() {
+                counts[sheet.rows[r][c].kind] += 1u64
+                if sheet.rows[r][c].formula != "" { formulas += 1u64 }
+                c += 1u64
+            }
+            r += 1u64
+        }
+        out.push_str("  ${sheet.name}: ${sheet.rows.len()} row(s) x ${max_col} col(s), ${sheet_dimension(sheet)}")
+        out.push_str(" [text ${counts[KIND_TEXT]}, number ${counts[KIND_NUMBER]}, bool ${counts[KIND_BOOL]}, date ${counts[KIND_DATE]}, error ${counts[KIND_ERROR]}, formula ${formulas}]")
+        if sheet.freeze_row > 0u64 || sheet.freeze_col > 0u64 {
+            out.push_str(" freeze ${col_letters(sheet.freeze_col)}${sheet.freeze_row + 1u64}")
+        }
+        out.push_str("\n")
+        i += 1u64
+    }
+    bytes_str(out.view_of())
+}
+
+// ---------- tests ----------
+
+pub fn demo_workbook() -> Workbook {
+    let wb = workbook_new()
+    let s1 = sheet_new("Data")
+    s1.freeze_row = 1u64
+    s1.widths = [18.0f64, 12.0f64, 12.0f64, 10.0f64]
+    s1.rows.push([cell_text("name"), cell_text("qty"), cell_text("when"), cell_text("ok")])
+    s1.rows.push([cell_text("apel, merah"), cell_number(42.0f64),
+        cell_date(iso_to_serial("2026-12-30") ?? 0.0f64), cell_bool(true)])
+    s1.rows.push([cell_text("say \"hi\""), cell_number(3.5f64),
+        cell_date(iso_to_serial("2025-01-01 13:30:00") ?? 0.0f64), cell_bool(false)])
+    let formula_cell = cell_number(45.5f64)
+    formula_cell.formula = "SUM(B2:B3)"
+    s1.rows.push([cell_empty(), formula_cell, cell_empty(), cell_empty()])
+    wb.sheets.push(s1)
+    let s2 = sheet_new("Second Sheet")
+    s2.rows.push([cell_text("héllo"), cell_number(-7.25f64)])
+    wb.sheets.push(s2)
+    wb
+}
+
+test "serial dates round-trip" {
+    assert serial_to_iso(1.0f64) == "1900-01-01"
+    assert serial_to_iso(59.0f64) == "1900-02-28"
+    assert serial_to_iso(61.0f64) == "1900-03-01"
+    assert serial_to_iso(45658.0f64) == "2025-01-01"
+    assert (iso_to_serial("2025-01-01") ?? 0.0f64) == 45658.0f64
+    assert (iso_to_serial("1900-01-01") ?? 0.0f64) == 1.0f64
+    assert (iso_to_serial("1900-03-01") ?? 0.0f64) == 61.0f64
+    let dt = iso_to_serial("2026-12-30 13:30:05") ?? 0.0f64
+    assert serial_to_iso(dt) == "2026-12-30 13:30:05"
+    assert iso_to_serial("2026-02-30") is .None
+    assert iso_to_serial("30-12-2026") is .None
+}
+
+test "column letters and refs" {
+    assert col_letters(0u64) == "A"
+    assert col_letters(25u64) == "Z"
+    assert col_letters(26u64) == "AA"
+    assert col_letters(701u64) == "ZZ"
+    let p = parse_ref("BC12")
+    assert p.ok && p.col == 54u64 && p.row == 11u64
+    assert parse_ref("$$A$$1").col == 0u64
+    assert !parse_ref("12").ok
+}
+
+test "write then read back, multi-sheet, all types" {
+    let bytes = write_workbook(demo_workbook())
+    let wb = read_workbook(bytes.view_of())
+    assert wb.err == ""
+    assert wb.sheets.len() == 2u64
+    assert wb.sheets[0].name == "Data"
+    assert wb.sheets[1].name == "Second Sheet"
+    assert wb.sheets[0].freeze_row == 1u64
+    assert wb.sheets[0].widths[0u64] == 18.0f64
+    assert cell_display(wb.sheets[0].rows[0u64][0u64]) == "name"
+    assert cell_display(wb.sheets[0].rows[1u64][0u64]) == "apel, merah"
+    assert wb.sheets[0].rows[1u64][1u64].num == 42.0f64
+    assert cell_display(wb.sheets[0].rows[1u64][2u64]) == "2026-12-30"
+    assert wb.sheets[0].rows[1u64][3u64].kind == KIND_BOOL
+    assert cell_display(wb.sheets[0].rows[2u64][0u64]) == "say \"hi\""
+    assert cell_display(wb.sheets[0].rows[2u64][2u64]) == "2025-01-01 13:30:00"
+    assert wb.sheets[0].rows[3u64][1u64].formula == "SUM(B2:B3)"
+    assert wb.sheets[0].rows[3u64][1u64].num == 45.5f64
+    assert wb.sheets[0].rows[3u64][0u64].kind == KIND_EMPTY
+    assert cell_display(wb.sheets[1].rows[0u64][0u64]) == "héllo"
+    assert wb.sheets[1].rows[0u64][1u64].num == -7.25f64
+}
+
+test "csv parse, infer, emit" {
+    let rows = parse_csv("a,\"b,c\",\"d\"\"e\"\r\n1,TRUE,2026-12-30\n007,3.5,\n")
+    assert rows.len() == 3u64
+    assert rows[0u64][1u64] == "b,c"
+    assert rows[0u64][2u64] == "d\"e"
+    assert infer_cell("42").kind == KIND_NUMBER
+    assert infer_cell("007").kind == KIND_TEXT
+    assert infer_cell("TRUE").kind == KIND_BOOL
+    assert infer_cell("2026-12-30").kind == KIND_DATE
+    assert infer_cell("").kind == KIND_EMPTY
+    let wb = read_workbook(write_workbook(demo_workbook()).view_of())
+    let csv = sheet_to_csv(wb.sheets[0])
+    assert csv.contains("name,qty,when,ok\n")
+    assert csv.contains("\"apel, merah\",42,2026-12-30,TRUE\n")
+}
+
+test "date format detection" {
+    assert is_date_format_code("yyyy-mm-dd")
+    assert is_date_format_code("dd/mm/yyyy hh:mm")
+    assert is_date_format_code("h:mm:ss")
+    assert !is_date_format_code("#,##0.00")
+    assert !is_date_format_code("0.00%")
+    assert !is_date_format_code("\"USD\" #,##0")
+    assert is_builtin_date_fmt(14u64)
+    assert !is_builtin_date_fmt(2u64)
+}
+
+test "inline strings, errors and sparse cells parse" {
+    let xml_text = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>inline &amp; co</t></is></c><c r=\"C1\" t=\"e\"><v>#DIV/0!</v></c></row><row r=\"3\"><c r=\"B3\"><f>A1*2</f><v>9</v></c></row></sheetData></worksheet>"
+    let sheet = parse_sheet(xml_text, [], [])
+    assert cell_display(sheet.rows[0u64][0u64]) == "inline & co"
+    assert sheet.rows[0u64][1u64].kind == KIND_EMPTY
+    assert sheet.rows[0u64][2u64].kind == KIND_ERROR
+    assert sheet.rows[2u64][1u64].formula == "A1*2"
+    assert sheet.rows[2u64][1u64].num == 9.0f64
+}
+
+test "garbage input is an error, not a crash" {
+    let wb = read_workbook("not a zip at all")
+    assert wb.err != ""
+}
